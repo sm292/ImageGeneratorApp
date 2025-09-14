@@ -1,6 +1,6 @@
-streamlit
-opencv-python-headless
-opencv-contrib-python-headless
+gradio
+opencv-python
+opencv-contrib-python
 pillow
 torch
 torchvision

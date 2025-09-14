@@ -7,172 +7,158 @@ Original file is located at
     https://colab.research.google.com/drive/1nlUzrwZ9HS9XTyxu2uVvBAOFIBqwJAlx
 """
 
+import gradio as gr
 import cv2
 import numpy as np
 from PIL import Image
-import streamlit as st
 import torch
+import torchvision.models as models
+import torchvision.transforms as transforms
 import torch.nn as nn
-import torch.optim as optim
-from torchvision import transforms, models
-import io
 
-# ----------------------------
-# 🔹 Utility Functions
-# ----------------------------
+# -----------------------------
+# 1. Simple OpenCV filters
+# -----------------------------
+def apply_filter(img, style):
+    img = np.array(img)
 
-# OpenCV Filters
-def apply_opencv_style(img, style):
     if style == "Cartoon":
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         gray = cv2.medianBlur(gray, 5)
-        edges = cv2.adaptiveThreshold(
-            gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 9, 9
-        )
+        edges = cv2.adaptiveThreshold(gray, 255,
+                                      cv2.ADAPTIVE_THRESH_MEAN_C,
+                                      cv2.THRESH_BINARY, 9, 9)
         color = cv2.bilateralFilter(img, 9, 300, 300)
         cartoon = cv2.bitwise_and(color, color, mask=edges)
-        return cartoon
+        return Image.fromarray(cartoon)
 
-    elif style == "Sketch":
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        inv = 255 - gray
-        blur = cv2.GaussianBlur(inv, (21, 21), 0)
-        sketch = cv2.divide(gray, 255 - blur, scale=256)
-        return cv2.cvtColor(sketch, cv2.COLOR_GRAY2BGR)
+    elif style == "Pencil Sketch":
+        gray, sketch = cv2.pencilSketch(img, sigma_s=60, sigma_r=0.07, shade_factor=0.05)
+        return Image.fromarray(sketch)
 
     elif style == "Oil Painting":
-        return cv2.xphoto.oilPainting(img, 7, 1)  # needs opencv-contrib
+        oil = cv2.xphoto.oilPainting(img, 7, 1)
+        return Image.fromarray(oil)
 
-    else:
-        return img
+    return Image.fromarray(img)
 
 
-# Neural Style Transfer
+# -----------------------------
+# 2. Neural Style Transfer
+# -----------------------------
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-vgg = models.vgg19(weights=models.VGG19_Weights.DEFAULT).features.to(device).eval()
 
-transform = transforms.Compose([
-    transforms.Resize((512, 512)),
-    transforms.ToTensor(),
-    transforms.Lambda(lambda x: x.mul(255))
+cnn = models.vgg19(pretrained=True).features.to(device).eval()
+
+# Normalization module
+cnn_normalization_mean = torch.tensor([0.485, 0.456, 0.406]).to(device)
+cnn_normalization_std = torch.tensor([0.229, 0.224, 0.225]).to(device)
+
+loader = transforms.Compose([
+    transforms.Resize((256, 256)),
+    transforms.ToTensor()
 ])
 
-def load_image(image):
-    image = transform(image).unsqueeze(0)
+def image_loader(image):
+    image = loader(image).unsqueeze(0)
     return image.to(device, torch.float)
 
-# Helper to get features
-def get_features(image, model, layers=None):
-    if layers is None:
-        layers = {
-            "0": "conv1_1",
-            "5": "conv2_1",
-            "10": "conv3_1",
-            "19": "conv4_1",
-            "21": "conv4_2",  # content representation
-            "28": "conv5_1"
-        }
-    features = {}
-    x = image
-    for name, layer in model._modules.items():
-        x = layer(x)
-        if name in layers:
-            features[layers[name]] = x
-    return features
 
-# Gram Matrix for style
-def gram_matrix(tensor):
-    _, d, h, w = tensor.size()
-    tensor = tensor.view(d, h * w)
-    gram = torch.mm(tensor, tensor.t())
-    return gram
+def run_style_transfer(content_img, style_img, num_steps=50, style_weight=1e6, content_weight=1):
+    content_img = image_loader(content_img)
+    style_img = image_loader(style_img)
+    input_img = content_img.clone()
 
-def run_style_transfer(content_img, style_img, num_steps=300, style_weight=1e6, content_weight=1):
-    content = load_image(content_img)
-    style = load_image(style_img)
+    optimizer = torch.optim.LBFGS([input_img.requires_grad_()])
 
-    content_features = get_features(content, vgg)
-    style_features = get_features(style, vgg)
+    mse_loss = nn.MSELoss()
+
+    def get_features(x):
+        layers = {'0': 'conv1_1',
+                  '5': 'conv2_1',
+                  '10': 'conv3_1',
+                  '19': 'conv4_1',
+                  '21': 'conv4_2',
+                  '28': 'conv5_1'}
+        features = {}
+        for name, layer in cnn._modules.items():
+            x = layer(x)
+            if name in layers:
+                features[layers[name]] = x
+        return features
+
+    def gram_matrix(x):
+        b, c, h, w = x.size()
+        features = x.view(b * c, h * w)
+        G = torch.mm(features, features.t())
+        return G.div(b * c * h * w)
+
+    style_features = get_features(style_img)
+    content_features = get_features(content_img)
     style_grams = {layer: gram_matrix(style_features[layer]) for layer in style_features}
 
-    target = content.clone().requires_grad_(True).to(device)
-    optimizer = optim.Adam([target], lr=0.003)
+    run = [0]
+    while run[0] <= num_steps:
 
-    for step in range(1, num_steps+1):
-        target_features = get_features(target, vgg)
-        content_loss = torch.mean((target_features["conv4_2"] - content_features["conv4_2"])**2)
+        def closure():
+            input_img.data.clamp_(0, 1)
+            optimizer.zero_grad()
+            input_features = get_features(input_img)
+            content_loss = mse_loss(input_features['conv4_2'], content_features['conv4_2'])
 
-        style_loss = 0
-        for layer in style_features:
-            target_f = target_features[layer]
-            target_g = gram_matrix(target_f)
-            style_g = style_grams[layer]
-            layer_loss = torch.mean((target_g - style_g)**2)
-            style_loss += layer_loss / (target_f.shape[1]**2)
+            style_loss = 0
+            for layer in style_grams:
+                input_feature = input_features[layer]
+                input_gram = gram_matrix(input_feature)
+                style_gram = style_grams[layer]
+                style_loss += mse_loss(input_gram, style_gram[:input_gram.size(0), :input_gram.size(1)])
 
-        total_loss = content_weight * content_loss + style_weight * style_loss
-        optimizer.zero_grad()
-        total_loss.backward()
-        optimizer.step()
+            loss = content_weight * content_loss + style_weight * style_loss
+            loss.backward()
+            return loss
 
-    return target.detach().cpu().squeeze().permute(1, 2, 0).numpy().astype(np.uint8)
+        optimizer.step(closure)
+        run[0] += 1
 
-# Convert image (numpy or torch output) to downloadable PNG
-def get_downloadable_image(img_array):
-    img = Image.fromarray(img_array)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    byte_im = buf.getvalue()
-    return byte_im
+    input_img.data.clamp_(0, 1)
+    img = input_img.cpu().clone().squeeze(0)
+    img = transforms.ToPILImage()(img)
+    return img
 
-# ----------------------------
-# 🔹 Streamlit UI
-# ----------------------------
-st.title("🎨 Image Style Generator")
-st.write("Upload an image and apply styles (OpenCV or AI Neural Style Transfer).")
 
-tab1, tab2 = st.tabs(["🖼 OpenCV Filters", "🤖 Neural Style Transfer"])
+# -----------------------------
+# 3. Gradio Interface
+# -----------------------------
+def process_image(content, style_choice, style_image=None):
+    if style_choice in ["Cartoon", "Pencil Sketch", "Oil Painting"]:
+        return apply_filter(content, style_choice)
+    elif style_choice == "Neural Style Transfer" and style_image is not None:
+        return run_style_transfer(content, style_image, num_steps=50)
+    else:
+        return content
 
-# ---- OpenCV Filters ----
-with tab1:
-    uploaded = st.file_uploader("Upload an image", type=["jpg", "jpeg", "png"], key="opencv")
-    styles = ["Original", "Cartoon", "Sketch", "Oil Painting"]
-    style_choice = st.selectbox("Choose a style:", styles, key="style")
 
-    if uploaded:
-        img = Image.open(uploaded)
-        img_cv = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
-        result = apply_opencv_style(img_cv, style_choice)
-        result_rgb = cv2.cvtColor(result, cv2.COLOR_BGR2RGB)
+with gr.Blocks() as demo:
+    gr.Markdown("# 🎨 Image Style Generator (Gradio Version)")
 
-        st.image(result_rgb, caption=style_choice)
+    with gr.Row():
+        content_input = gr.Image(type="pil", label="Upload Image")
+        style_input = gr.Image(type="pil", label="Upload Style Image (only for Neural Style Transfer)")
 
-        # Download button
-        st.download_button(
-            label="📥 Download Image",
-            data=get_downloadable_image(result_rgb),
-            file_name=f"{style_choice.lower()}_output.png",
-            mime="image/png"
-        )
+    style_choice = gr.Radio(
+        ["Cartoon", "Pencil Sketch", "Oil Painting", "Neural Style Transfer"],
+        label="Choose Style",
+        value="Cartoon"
+    )
 
-# ---- Neural Style Transfer ----
-with tab2:
-    content_file = st.file_uploader("Upload Content Image", type=["jpg","png"], key="content")
-    style_file = st.file_uploader("Upload Style Image", type=["jpg","png"], key="styleimg")
+    output = gr.Image(type="pil", label="Styled Image")
 
-    if content_file and style_file:
-        content_img = Image.open(content_file).convert("RGB")
-        style_img = Image.open(style_file).convert("RGB")
+    run_button = gr.Button("Generate")
 
-        st.write("⚡ Running Neural Style Transfer (may take a few minutes)...")
-        output = run_style_transfer(content_img, style_img, num_steps=200)
+    run_button.click(
+        fn=process_image,
+        inputs=[content_input, style_choice, style_input],
+        outputs=output
+    )
 
-        st.image(output, caption="Stylized Image")
-
-        # Download button
-        st.download_button(
-            label="📥 Download Stylized Image",
-            data=get_downloadable_image(output),
-            file_name="neural_style_output.png",
-            mime="image/png"
-        )
+demo.launch()
