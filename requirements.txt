@@ -1,0 +1,6 @@
+streamlit
+opencv-python-headless
+opencv-contrib-python-headless
+pillow
+torch
+torchvision
